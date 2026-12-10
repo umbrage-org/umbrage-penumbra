@@ -3,12 +3,13 @@
     SPDX-FileCopyrightText: 2025-2026 Shomy
 */
 use std::io::Read;
+use std::num::NonZeroU32;
 
 use acon::MMIO;
 use hacc::DaEntry;
 use log::{debug, info, warn};
 
-use crate::da::extensions::{KeyDeriveId, KeyDeriveParams, KeySize, SejParams};
+use crate::da::extensions::{KeyDeriveId, KeyDeriveParams, KeySize, RpmbInfo, SejParams};
 use crate::da::protocol::NOOP_PROGRESS;
 use crate::da::xflash::Cmd;
 use crate::da::xflash::structs::AddressLengthParams;
@@ -17,13 +18,13 @@ use crate::da::{DownloadProtocolExt, XFlash};
 use crate::error::{PenumbraError, ProtocolError, Result};
 use crate::port::{MAX_TIMEOUT, MtkPort};
 use crate::storage::RPMB_FRAME_DATA_SZ;
-use crate::traits::{ProgressCallback, Reader, ToBytes, Writer};
+use crate::traits::{FromBytes, ProgressCallback, Reader, ToBytes, Writer};
 use crate::utils::analysis::{ArchAnalyzer, Thumb2Analyzer};
-use crate::{DownloadProtocol, RpmbRegion, Storage};
+use crate::{DownloadProtocol, RpmbRegion};
 
 const DA_EXT: &[u8] = include_bytes!("../../../payloads/da_x.bin");
 // Won't go faster, and bigger packets makes the device hang
-const RPMB_WRITE_PKT_LEN: usize = 32 * 1024;
+const RPMB_WRITE_PKT_LEN: usize = 0x10000;
 const POINTER_TABLE_MAGIC: u32 = 0x54525450;
 
 pub fn boot_extensions<P: MtkPort>(
@@ -57,7 +58,6 @@ pub fn boot_extensions<P: MtkPort>(
 
     debug!("Received extension ack: {:?}", ack);
 
-    let sej_base = chip.hacc();
     // return 0 if None
     let tzcc_base = chip.tzcc().map(|n| n.get()).unwrap_or_default();
     let da2_base = da.da2().addr();
@@ -67,19 +67,10 @@ pub fn boot_extensions<P: MtkPort>(
     let write_pkt_len = xflash.write_packet_length.unwrap_or(0x100) as u32;
     let usb_log = xflash.usb_log_channel as u32;
 
-    let ctx = DaCtx {
-        sej_base,
-        tzcc_base,
-        da2_base,
-        da2_size,
-        storage_type,
-        read_pkt_len,
-        write_pkt_len,
-        usb_log,
-    };
+    let ctx =
+        DaCtx { tzcc_base, da2_base, da2_size, storage_type, read_pkt_len, write_pkt_len, usb_log };
 
     debug!("Sending DA context to device:");
-    debug!("  SEJ base: 0x{:08X}", ctx.sej_base);
     debug!("  TZCC base: 0x{:08X}", ctx.tzcc_base);
     debug!("  DA2 base: 0x{:08X}", ctx.da2_base);
     debug!("  DA2 size: 0x{:08X}", ctx.da2_size);
@@ -97,6 +88,8 @@ fn prepare_extensions(xflash: &mut XFlash, da: &DaEntry<'_>) -> Option<Vec<u8>> 
     let da2 = da.da2_code();
     let da2address = da.da2().addr() as u64;
 
+    let chip = xflash.get_devinfo().chip()?;
+
     let mut da_ext_data = DA_EXT.to_vec();
 
     let analyzer = Thumb2Analyzer::new(da2.into(), da2address);
@@ -108,40 +101,40 @@ fn prepare_extensions(xflash: &mut XFlash, da: &DaEntry<'_>) -> Option<Vec<u8>> 
 
     // kernel main
     let off = analyzer.str_xref("\n***10.dagent_register_commands.\n")?;
-    let off = analyzer.next_bl_from_off(off + 6)?; // Skip dprintf
-    let off = analyzer.bl_target(off)?;
+    let off = analyzer.insns_from(off + 6).calls().next()?; // Skip dprintf
     let off = analyzer.va_to_off(off)?;
     // + 0x20 to account of the extloader just in case
-    let off = analyzer.next_bl_from_off(off)?;
-    let reg_devc = analyzer.bl_target(off)? as u32 | 1;
+    let reg_devc = analyzer.insns_from(off).calls().next()? as u32 | 1;
 
     debug!("Found register_device_ctrl at 0x{:08X}", reg_devc);
 
     let off = analyzer.va_to_off(reg_devc as u64)?;
-    let off = analyzer.next_bl_from_off(off)?;
-    let malloc = analyzer.bl_target(off)? as u32 | 1;
+    let malloc = analyzer.insns_from(off).calls().next()? as u32 | 1;
 
     debug!("Found malloc at 0x{:08X}", malloc);
 
-    let off = analyzer.fn_from_str("%s, mmc_set_part_config done!!\n")?;
-    let off = analyzer.next_bl_from_off(off)?; // Skip dprintf
-
-    let off = analyzer.bl_target(off)?;
-    let mmc_get_card = off as u32 | 1;
-
-    debug!("Found mmc_get_card at 0x{:08X}", mmc_get_card);
-
-    let uart_base = xflash.get_devinfo().chip()?.uart0();
+    let uart_base = chip.uart0();
 
     debug!("UART base address at 0x{:X}", uart_base);
+
+    let sej_base = chip.hacc();
+
+    debug!("SEJ base address at 0x{:X}", sej_base);
+
+    let msdc_base = chip.msdc0();
+    let ufshci_base = chip.ufshci().map_or(0, NonZeroU32::get);
+
+    debug!("MSDC0 base address at 0x{:X}, UFSHCI base address at 0x{:X}", msdc_base, ufshci_base);
 
     let table = ExtPointerTable {
         magic: POINTER_TABLE_MAGIC,
         uart_base,
+        sej_base,
         reg_devc,
         malloc,
         free,
-        mmc_get_card,
+        msdc_base,
+        ufshci_base,
     };
 
     let off = da_ext_data.len() - ExtPointerTable::SIZE;
@@ -243,6 +236,12 @@ fn init_rpmb<P: MtkPort>(xflash: &mut XFlash, port: &mut P, region: RpmbRegion) 
     Ok(())
 }
 
+pub(super) fn rpmb_info<P: MtkPort>(xflash: &mut XFlash, port: &mut P) -> Result<RpmbInfo> {
+    let rpmb_info = xflash.devctrl(port, Cmd::ExtRpmbInfo, None)?;
+
+    RpmbInfo::from_bytes(&rpmb_info).ok_or_else(|| ProtocolError::InvalidResponseFormat.into())
+}
+
 pub(super) fn read_rpmb<W: Writer, F: ProgressCallback, P: MtkPort>(
     xflash: &mut XFlash,
     port: &mut P,
@@ -252,12 +251,7 @@ pub(super) fn read_rpmb<W: Writer, F: ProgressCallback, P: MtkPort>(
     writer: W,
     progress: F,
 ) -> Result<()> {
-    init_rpmb(xflash, port, region)?;
-
-    let storage = xflash.get_storage(port).ok_or(ProtocolError::CannotGetStorageInfo)?;
-
-    let rpmb_size = storage.get_rpmb_size();
-    let max_sectors = (rpmb_size / RPMB_FRAME_DATA_SZ as u64) as u32;
+    let max_sectors = rpmb_info(xflash, port)?.get_region(region).max_sectors();
     if start_sector.checked_add(num_sectors).is_none_or(|end| end > max_sectors) {
         return Err(PenumbraError::RpmbSectorOutOfBounds.into());
     }
@@ -284,10 +278,7 @@ pub(super) fn write_rpmb<R: Reader, F: ProgressCallback, P: MtkPort>(
 ) -> Result<()> {
     init_rpmb(xflash, port, region)?;
 
-    let storage = xflash.get_storage(port).ok_or(ProtocolError::CannotGetStorageInfo)?;
-
-    let rpmb_size = storage.get_rpmb_size();
-    let max_sectors = (rpmb_size / RPMB_FRAME_DATA_SZ as u64) as u32;
+    let max_sectors = rpmb_info(xflash, port)?.get_region(region).max_sectors();
     if start_sector.checked_add(num_sectors).is_none_or(|end| end > max_sectors) {
         return Err(PenumbraError::RpmbSectorOutOfBounds.into());
     }

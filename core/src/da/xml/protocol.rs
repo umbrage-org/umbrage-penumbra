@@ -17,7 +17,7 @@ use crate::activity::{Activity, DeviceActivity};
 #[cfg(feature = "exploits")]
 use crate::da::DownloadProtocolExt;
 #[cfg(feature = "exploits")]
-use crate::da::extensions;
+use crate::da::extensions::{self, RpmbInfo};
 use crate::da::protocol::{DataType, NOOP_PROGRESS, PacketHeader};
 use crate::da::storage::{get_aux_gpt_parts, get_gpt_parts};
 use crate::da::xml::cmd::{
@@ -461,7 +461,6 @@ impl Xml {
             }
         }
 
-        let packet_length = get_tag_usize(resp, "arg/packet_length")?;
         let info: String = get_tag(resp, "arg/info").unwrap_or_default();
         debug!("Received CMD:UPLOAD-FILE command.");
         debug!("  Info: {info}");
@@ -486,7 +485,6 @@ impl Xml {
 
         let result = 'upload: {
             while bytes_received < size {
-                let to_read = (size - bytes_received).min(packet_length as u64) as usize;
                 if let Err(e) = self.read_ack(port) {
                     break 'upload Err(e);
                 }
@@ -506,7 +504,7 @@ impl Xml {
                     break 'upload Err(e);
                 }
 
-                bytes_received += to_read as u64;
+                bytes_received += data.len() as u64;
                 progress(bytes_received, size);
             }
 
@@ -1140,6 +1138,10 @@ impl DownloadProtocolExt for Xml {
 
     fn write_register<P: MtkPort>(&mut self, port: &mut P, addr: u64, value: u32) -> Result<()> {
         exts::write_register(self, port, addr, value)
+    }
+
+    fn rpmb_info<P: MtkPort>(&mut self, port: &mut P) -> Result<RpmbInfo> {
+        exts::rpmb_info(self, port)
     }
 
     fn read_rpmb<W: Writer, F: ProgressCallback, P: MtkPort>(
