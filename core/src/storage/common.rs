@@ -4,6 +4,7 @@
 */
 
 use enum_dispatch::enum_dispatch;
+use hacc::{BOOTCTRL_SLOT_B_SUFFIX, BootPartition};
 
 use super::{EmmcPartition, UfsPartition};
 use crate::error::PenumbraError;
@@ -167,10 +168,45 @@ pub trait Storage {
     fn get_pl2_size(&self) -> u64;
     fn get_user_size(&self) -> u64;
     fn get_rpmb_size(&self) -> u64;
+
+    fn get_part_kind(&self, name: &str) -> PartitionKind {
+        if !is_boot_part(name) {
+            return self.get_user_part();
+        }
+
+        match boot_slot(name) {
+            BootPartition::A => self.get_pl_part1(),
+            BootPartition::B => self.get_pl_part2(),
+        }
+    }
+}
+
+fn boot_slot(name: &str) -> BootPartition {
+    if name == "preloader_backup" || name.ends_with(BOOTCTRL_SLOT_B_SUFFIX) {
+        BootPartition::B
+    } else {
+        BootPartition::A
+    }
 }
 
 pub fn is_pl_part(name: &str) -> bool {
-    matches!(name, "preloader" | "preloader_backup")
+    matches!(name, "preloader" | "preloader_backup" | "preloader_a" | "preloader_b")
+}
+
+pub fn is_boot_part(name: &str) -> bool {
+    matches!(
+        name,
+        "rot_boot_fmc"
+            | "rot_boot_fw"
+            | "rot_boot_fmc_a"
+            | "rot_boot_fmc_b"
+            | "rot_boot_fw_a"
+            | "rot_boot_fw_b"
+            | "boot_layout_a"
+            | "boot_layout_b"
+            | "debug_cert_a"
+            | "debug_cert_b"
+    ) || is_pl_part(name)
 }
 
 pub fn is_sparse(magic: &[u8]) -> bool {
